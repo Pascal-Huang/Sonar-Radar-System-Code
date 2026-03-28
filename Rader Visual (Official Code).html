@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Foreign Body Detection</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Orbitron:wght@700&display=swap');
+
+* { margin:0; padding:0; box-sizing:border-box; }
+
+body {
+  background: #020d18;
+  font-family: 'Share Tech Mono', monospace;
+  color: #00aaff;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  overflow: hidden;
+}
+
+body::after {
+  content:'';
+  position:fixed; inset:0;
+  background: repeating-linear-gradient(180deg, transparent 0px, transparent 3px, rgba(0,0,0,0.05) 3px, rgba(0,0,0,0.05) 4px);
+  pointer-events:none; z-index:999;
+}
+
+h1 {
+  font-family: 'Orbitron', monospace;
+  font-size: 13px;
+  letter-spacing: 8px;
+  color: rgba(0,170,255,0.5);
+}
+
+.layout { display:flex; align-items:flex-end; gap:28px; }
+
+canvas { display:block; }
+
+.panel { display:flex; flex-direction:column; gap:12px; width:165px; padding-bottom:4px; }
+
+.stat {
+  border-left: 2px solid rgba(0,170,255,0.4);
+  padding: 8px 12px;
+  background: rgba(0,40,80,0.3);
+}
+.stat-label { font-size:8px; letter-spacing:3px; color:rgba(0,170,255,0.4); margin-bottom:4px; }
+.stat-value { font-family:'Orbitron',monospace; font-size:26px; font-weight:700; color:#00aaff; text-shadow:0 0 16px #00aaff; line-height:1; }
+.stat-unit { font-size:8px; color:rgba(0,170,255,0.35); margin-top:2px; letter-spacing:2px; }
+
+.threat {
+  border:1px solid #00aaff; padding:10px 12px; text-align:center;
+  font-family:'Orbitron',monospace; font-size:9px; letter-spacing:2px;
+  color:#00aaff; text-shadow:0 0 10px #00aaff;
+}
+.threat.danger { border-color:#ff4466; color:#ff4466; text-shadow:0 0 14px #ff4466; animation:blink 0.3s infinite; }
+@keyframes blink { 50%{ opacity:0.15; } }
+
+.connect-area { display:flex; flex-direction:column; align-items:center; gap:8px; }
+button {
+  font-family:'Orbitron',monospace; font-size:9px; letter-spacing:4px;
+  padding:8px 22px; background:transparent;
+  border:1px solid rgba(0,170,255,0.5); color:#00aaff; cursor:pointer; transition:all 0.2s;
+}
+button:hover:not(:disabled) { background:#00aaff; color:#000; box-shadow:0 0 20px #00aaff; }
+button:disabled { border-color:rgba(0,170,255,0.2); color:rgba(0,170,255,0.25); cursor:default; }
+.status { font-size:9px; letter-spacing:2px; color:rgba(0,170,255,0.3); }
+.status.live { color:#00aaff; }
+.status.err  { color:#ff4466; }
+</style>
+</head>
+<body>
+
+<h1>◈  FOREIGN BODY DETECTION  ◈</h1>
+
+<div class="layout">
+  <canvas id="radar"></canvas>
+
+  <div class="panel">
+    <div class="stat">
+      <div class="stat-label">BEARING</div>
+      <div class="stat-value" id="val-angle">---</div>
+      <div class="stat-unit">DEGREES</div>
+    </div>
+    <div class="stat">
+      <div class="stat-label">DISTANCE</div>
+      <div class="stat-value" id="val-dist">---</div>
+      <div class="stat-unit">CENTIMETRES</div>
+    </div>
+    <div class="threat" id="threat-box">◈  ALL CLEAR  ◈</div>
+  </div>
+</div>
+
+<div class="connect-area">
+  <button id="btn-connect">⬡  Connect ESP32</button>
+  <div class="status" id="conn-status">simulation mode — open in Chrome to connect</div>
+</div>
+
+<script>
+const canvas = document.getElementById('radar');
+const ctx    = canvas.getContext('2d');
+
+// Full circle size internally, but canvas height = R so only top half shows
+const SIZE = 500;
+const R    = SIZE/2 - 20;
+
+canvas.width  = SIZE;
+canvas.height = SIZE/2 + 4;   // only the top half is rendered
+
+// Origin sits at the BOTTOM-CENTRE of the canvas (= the horizontal cut)
+const cx = SIZE / 2;
+const cy = canvas.height;      // bottom of canvas = circle centre
+
+const MAX_CM        = 40;
+const THREAT_CM     = 10;      // match ESP32 DETECTION_THRESHOLD
+const THREAT_HOLD   = 2000;    // ms before alert clears
+
+let currentAngle = 90;
+let currentDist  = null;
+let connected    = false;
+let sweepDir     = 1;
+let simAngle     = 0;
+
+let lastDangerMs = 0;
+
+const blips = {};
+
+// ── COORDINATE MATHS ─────────────────────────────────────
+// servo 0°  → left end of baseline   (cx-R, cy)
+// servo 90° → top of arc             (cx, cy-R)
+// servo 180°→ right end of baseline  (cx+R, cy)
+//
+// Formula:
+//   rad = (180 - servoDeg) * PI/180
+//   x   = cx + cos(rad) * r
+//   y   = cy - sin(rad) * r    ← MINUS keeps points above baseline
+function toXY(servoDeg, distCm) {
+  const norm = Math.min(distCm / MAX_CM, 1.0);
+  const rad  = (180 - servoDeg) * Math.PI / 180;
+  return {
+    x: cx + Math.cos(rad) * R * norm,
+    y: cy - Math.sin(rad) * R * norm
+  };
+}
+
+// ── WEB SERIAL ────────────────────────────────────────────
+document.getElementById('btn-connect').addEventListener('click', async () => {
+  if (!('serial' in navigator)) { setStatus('Use Chrome for Web Serial', 'err'); return; }
+  try {
+    const port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+    connected = true;
+    document.getElementById('btn-connect').disabled = true;
+    setStatus('ESP32 connected — live data', 'live');
+    const decoder = new TextDecoderStream();
+    port.readable.pipeTo(decoder.writable);
+    const reader = decoder.readable.getReader();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        const parts = line.trim().split(',');
+        if (parts.length === 2) {
+          const a = parseInt(parts[0]);
+          const d = parseInt(parts[1]);
+          if (!isNaN(a) && !isNaN(d)) ingest(a, d);
+        }
+      }
+    }
+  } catch(e) { setStatus('Connection failed — simulation mode', 'err'); }
+});
+
+function setStatus(msg, cls) {
+  const el = document.getElementById('conn-status');
+  el.textContent = msg; el.className = 'status '+(cls||'');
+}
+
+// ── INGEST ────────────────────────────────────────────────
+function ingest(angle, dist) {
+  currentAngle = Math.max(0, Math.min(180, angle));
+  currentDist  = dist;
+
+  const inRange = dist > 0 && dist <= MAX_CM;
+  if (inRange) {
+    blips[currentAngle] = { dist, alpha: 1.0 };
+    if (dist <= THREAT_CM) lastDangerMs = Date.now();
+  }
+
+  document.getElementById('val-angle').textContent = String(currentAngle).padStart(3,'0');
+  document.getElementById('val-dist').textContent  = inRange ? String(dist).padStart(3,'0') : '---';
+}
+
+// Threat box — polls every 150ms, self-clears after THREAT_HOLD
+setInterval(() => {
+  const tb = document.getElementById('threat-box');
+  if (Date.now() - lastDangerMs < THREAT_HOLD) {
+    tb.className='threat danger'; tb.textContent='⚠  THREAT DETECTED  ⚠';
+  } else {
+    tb.className='threat'; tb.textContent='◈  ALL CLEAR  ◈';
+  }
+}, 150);
+
+// Simulation — safe distances, no threat triggers
+const simObs = [
+  { angle: 30,  dist: 30, spread: 8 },
+  { angle: 90,  dist: 25, spread: 6 },
+  { angle: 150, dist: 33, spread: 8 },
+];
+function simSonar(a) {
+  for (const o of simObs)
+    if (Math.abs(a - o.angle) < o.spread)
+      return Math.round(o.dist + (Math.random()-0.5)*2);
+  return null;
+}
+setInterval(() => {
+  if (connected) return;
+  simAngle += sweepDir * 2;
+  if (simAngle >= 180) { simAngle = 180; sweepDir = -1; }
+  if (simAngle <= 0)   { simAngle = 0;   sweepDir =  1; }
+  const d = simSonar(simAngle);
+  ingest(simAngle, d !== null ? d : MAX_CM + 5);
+}, 28);
+
+// ── DRAW ─────────────────────────────────────────────────
+function drawGrid() {
+  // Semicircle background
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, Math.PI, 0, false);
+  ctx.lineTo(cx + R, cy);
+  ctx.lineTo(cx - R, cy);
+  ctx.closePath();
+  ctx.fillStyle = '#030f1c';
+  ctx.fill();
+
+  // Range rings
+  for (let i = 1; i <= 4; i++) {
+    const rr = R * i / 4;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rr, Math.PI, 0, false);
+    ctx.strokeStyle = i === 4 ? 'rgba(0,150,255,0.3)' : 'rgba(0,150,255,0.1)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(0,150,255,0.3)';
+    ctx.font = '9px Share Tech Mono';
+    ctx.textAlign = 'center';
+    ctx.fillText(`${i * 10}cm`, cx + rr - 6, cy - 5);
+  }
+
+  // Spokes every 30°
+  for (let s = 0; s <= 180; s += 30) {
+    const tip = toXY(s, MAX_CM);
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(tip.x, tip.y);
+    ctx.strokeStyle = (s === 0 || s === 90 || s === 180)
+      ? 'rgba(0,150,255,0.22)' : 'rgba(0,150,255,0.08)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Labels just outside arc
+    const lbl = toXY(s, MAX_CM * 1.1);
+    ctx.fillStyle = 'rgba(0,150,255,0.5)';
+    ctx.font = '9px Share Tech Mono';
+    ctx.textAlign = 'center';
+    ctx.fillText(`${s}°`, lbl.x, lbl.y);
+  }
+  ctx.textAlign = 'left';
+
+  // Baseline
+  ctx.beginPath();
+  ctx.moveTo(cx - R - 8, cy);
+  ctx.lineTo(cx + R + 8, cy);
+  ctx.strokeStyle = 'rgba(0,150,255,0.3)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Outer arc border
+  ctx.beginPath();
+  ctx.arc(cx, cy, R, Math.PI, 0, false);
+  ctx.strokeStyle = 'rgba(0,150,255,0.45)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+}
+
+function drawSweep() {
+  const tip    = toXY(currentAngle, MAX_CM);
+  const cRad   = (180 - currentAngle) * Math.PI / 180;
+
+  // Glow trail
+  for (let i = 0; i < 55; i++) {
+    const tRad  = (180 - (currentAngle - sweepDir * i)) * Math.PI / 180;
+    const alpha = (1 - i / 55) * 0.1;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    // arc from trail edge to current — direction depends on sweep
+    ctx.arc(cx, cy, R, tRad, cRad, sweepDir < 0);
+    ctx.closePath();
+    ctx.fillStyle = `rgba(0,150,255,${alpha})`;
+    ctx.fill();
+  }
+
+  // Main line
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(tip.x, tip.y);
+  ctx.strokeStyle = '#00aaff';
+  ctx.lineWidth = 2;
+  ctx.shadowBlur = 14;
+  ctx.shadowColor = '#00aaff';
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+}
+
+function drawBlips() {
+  for (const aStr in blips) {
+    const b  = blips[aStr];
+    b.alpha *= 0.987;
+    if (b.alpha < 0.02) { delete blips[aStr]; continue; }
+
+    const pos = toXY(parseInt(aStr), b.dist);
+    const col = b.dist <= THREAT_CM ? '255,60,80' : b.dist < 25 ? '255,200,60' : '0,180,255';
+
+    // Line from origin
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(pos.x, pos.y);
+    ctx.strokeStyle = `rgba(${col},${b.alpha * 0.2})`;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Dot
+    const sz = b.dist <= THREAT_CM ? 6 : b.dist < 25 ? 4 : 3;
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y, sz, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${col},${b.alpha})`;
+    ctx.shadowBlur = 16;
+    ctx.shadowColor = `rgba(${col},1)`;
+    ctx.fill();
+    ctx.shadowBlur = 0;
+
+    // Ripple on fresh blips
+    if (b.alpha > 0.6) {
+      ctx.beginPath();
+      ctx.arc(pos.x, pos.y, sz + (1 - b.alpha) * 22, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(${col},${(1 - b.alpha) * 0.5})`;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+  }
+}
+
+function drawCenter() {
+  ctx.beginPath();
+  ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+  ctx.fillStyle = '#00aaff';
+  ctx.shadowBlur = 14; ctx.shadowColor = '#00aaff';
+  ctx.fill();
+  ctx.shadowBlur = 0;
+}
+
+function frame() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Clip to the upper semicircle
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, R + 2, Math.PI, 0, false);
+  ctx.lineTo(cx + R + 2, cy + 2);
+  ctx.lineTo(cx - R - 2, cy + 2);
+  ctx.closePath();
+  ctx.clip();
+
+  drawGrid();
+  drawSweep();
+  drawBlips();
+  ctx.restore();
+
+  drawCenter();
+  requestAnimationFrame(frame);
+}
+
+frame();
+</script>
+</body>
+</html>
